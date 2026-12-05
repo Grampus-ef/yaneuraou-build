@@ -27,13 +27,14 @@ jobs:
           msystem: UCRT64
           update: true
           install: >-
+            git
             make
             python
             mingw-w64-ucrt-x86_64-gcc
       - name: Preserve upstream and prepare diagnostic build
         shell: msys2 {0}
         run: |
-          set -eu
+          set -euo pipefail
           mkdir -p result
           cd witch
           git rev-parse HEAD > ../result/UPSTREAM.txt
