@@ -1,0 +1,114 @@
+name: SILENT_MAJORITY 1.24 TT legality audit
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/silent_majority_tt_audit.yml
+permissions:
+  contents: read
+jobs:
+  baseline:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        cpu: [ZEN2]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Jangja/silent_majority
+          ref: df44bc3bb2eec783706b195676796bc91f09ece3
+          path: witch
+          persist-credentials: false
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git
+            make
+            python
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-libgomp
+      - name: Preserve upstream and prepare diagnostic build
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          mkdir -p result
+          cd witch
+          git rev-parse HEAD > ../result/UPSTREAM.txt
+          git archive --format=zip -o ../result/upstream-source.zip HEAD
+          python - <<'PY'
+          from pathlib import Path
+          p = Path('src/usi.cpp')
+          s = p.read_bytes()
+          marker = b'else if (token == "position" ) setPosition(pos, ssCmd);'
+          assert s.count(marker) == 1
+          probe = b'else if (token == "legalall") { std::vector<std::string> moves; for (MoveList<LegalAll> ml(pos); !ml.end(); ++ml) moves.push_back(ml.move().toUSI()); std::sort(moves.begin(), moves.end()); std::cout << "legalall " << moves.size(); for (const auto& m : moves) std::cout << " " << m; std::cout << std::endl; }'
+          drop = b'else if (token == "auditdrop") { for (Square to : {SQ55, SQ76}) { Move m = makeDropMove(Pawn, to); std::cout << "auditdrop " << m.toUSI() << " fast=" << pos.moveIsPseudoLegal(m) << " strict=" << pos.moveIsPseudoLegal(m, true) << " pinned=" << pos.pseudoLegalMoveIsLegal<false, false>(m, pos.pinnedBB()) << " legalall=" << MoveList<LegalAll>(pos).contains(m) << std::endl; } }'
+          p.write_bytes(s.replace(marker, marker + b'\n\t\t' + probe + b'\n\t\t' + drop))
+          # LegalAll is instantiated only in debug/learning builds upstream.
+          # Enable that existing implementation for the audit command in release builds.
+          import re
+          p = Path('src/generateMoves.cpp')
+          s = p.read_bytes()
+          s, n = re.subn(rb'#if !defined NDEBUG \|\| defined LEARN\r?\n(template ExtMove\* generateMoves<LegalAll[^\n]+\n)#endif\r?\n', rb'\1', s)
+          assert n == 1
+          p.write_bytes(s)
+          PY
+          case '${{ matrix.cpu }}' in
+            AVX2_BMI2) flags="-march=x86-64 -mavx2 -mbmi2 -msse4.2 -DHAVE_AVX2 -DHAVE_BMI2 -DHAVE_SSE4 -DHAVE_SSE42";;
+            ZEN1|ZEN2)
+              python - <<'PY'
+          from pathlib import Path
+          p = Path('src/ifdef.hpp')
+          s = p.read_bytes()
+          assert s.count(b'#define HAVE_BMI2') == 1
+          p.write_bytes(s.replace(b'#define HAVE_BMI2', b'// BMI2 independent of AVX2'))
+          p = Path('src/common.hpp')
+          s = p.read_bytes()
+          assert s.count(b'#if defined HAVE_BMI2') >= 1
+          p.write_bytes(s.replace(b'#if defined HAVE_BMI2', b'#if defined HAVE_BMI2 || defined HAVE_AVX2', 1))
+          PY
+              cpu=znver1
+              if [ '${{ matrix.cpu }}' = ZEN2 ]; then cpu=znver2; fi
+              flags="-march=$cpu -mavx2 -mno-bmi2 -msse4.2 -DHAVE_AVX2 -DHAVE_SSE4 -DHAVE_SSE42";;
+            SSE41) flags="-march=x86-64 -msse4.1 -mno-avx -mno-bmi2 -DHAVE_SSE4";;
+          esac
+          git diff --binary > ../result/diagnostic.patch
+          printf '%s\n' "$flags" > ../result/CPU_FLAGS.txt
+          g++ --version > ../result/COMPILER.txt
+          cd src
+          make -j2 CFLAGS="-std=c++17 -fno-exceptions -fno-rtti -O2 -MMD -MP -fopenmp -DNDEBUG $flags" 2>&1 | tee ../../result/BUILD.log
+          test -f apery.exe
+          cp apery.exe "../../result/SILENT_MAJORITY_124_${{ matrix.cpu }}_AUDIT.exe"
+      - name: USI and startpos legalall smoke test
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem result/*.exe
+          $log = 'usi', 'position startpos', 'legalall', 'quit' | & $exe.FullName
+          $log | Set-Content result/USI.log
+          if ($LASTEXITCODE -ne 0 -or -not ($log -contains 'usiok')) { throw 'USI failed' }
+          $line = @($log | Where-Object { $_ -match '^legalall 30 ' })
+          if ($line.Count -ne 1) { throw 'Expected 30 startpos moves' }
+          $moves = @($line[0].Split(' ') | Select-Object -Skip 2)
+          if ($moves.Count -ne 30 -or @($moves | Sort-Object -Unique).Count -ne 30) { throw 'Duplicate or missing moves' }
+          (Get-FileHash $exe.FullName -Algorithm SHA256).Hash + '  ' + $exe.Name | Set-Content result/SHA256.txt
+      - name: Probe TT-style pawn drop legality (no evaluation files)
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem result/*.exe
+          $log = 'usi', 'position startpos moves 7g7f 3c3d 7f7e 3d3e 7e7d 3e3f 7d7c+ 3f3g+', 'auditdrop', 'legalall', 'quit' | & $exe.FullName
+          $log | Set-Content result/TT_LEGALITY.log
+          $log | Write-Output
+          if ($LASTEXITCODE -ne 0) { throw 'Probe process failed' }
+          if (-not ($log -contains 'auditdrop P*5e fast=1 strict=0 pinned=1 legalall=0')) { throw 'Expected nifu diagnostic not reproduced' }
+          if (-not ($log -contains 'auditdrop P*7f fast=1 strict=1 pinned=1 legalall=1')) { throw 'Legal drop control failed' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: SM124-TT-audit-${{ matrix.cpu }}
+          path: result/
+          if-no-files-found: error
