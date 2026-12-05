@@ -31,6 +31,7 @@ jobs:
             make
             python
             mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-libgomp
       - name: Preserve upstream and prepare diagnostic build
         shell: msys2 {0}
         run: |
