@@ -1,0 +1,97 @@
+name: SILENT_MAJORITY 1.24 independent move generation audit
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/silent_majority_movegen_audit.yml
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        cpu: [AVX2_BMI2, ZEN1, ZEN2, SSE41]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 47500973712
+          name: SM124-audit-${{ matrix.cpu }}
+          path: baseline
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install independent rules reference
+        run: python -m pip install python-shogi==1.1.1
+      - name: Compare complete legal move sets
+        shell: bash
+        run: |
+          mkdir -p audit-result
+          python - <<'PY'
+          import collections, hashlib, json, random, subprocess
+          from pathlib import Path
+          import shogi
+
+          out = Path('audit-result')
+          exe, = Path('baseline').resolve().glob('*.exe')
+          rng = random.Random(20261205)
+          cases = []
+          def add(board, name):
+              moves = sorted(m.usi() for m in board.legal_moves)
+              cases.append(dict(name=name, sfen=board.sfen(), moves=moves, check=bool(board.is_check())))
+          board = shogi.Board()
+          add(board, 'startpos')
+          for m in '7g7f 3c3d 7f7e 3d3e 7e7d 3e3f 7d7c+ 3f3g+'.split():
+              assert shogi.Move.from_usi(m) in board.legal_moves, m
+              board.push_usi(m)
+              add(board, 'pawn-capture-sequence-' + str(len(cases)))
+          for game in range(20):
+              board = shogi.Board()
+              for ply in range(100):
+                  add(board, f'random-{game:02d}-{ply:03d}')
+                  moves = sorted(m.usi() for m in board.legal_moves)
+                  if not moves:
+                      break
+                  board.push_usi(rng.choice(moves))
+          case_bytes = json.dumps(cases, ensure_ascii=True, sort_keys=True).encode()
+          (out / 'cases.json').write_bytes(case_bytes)
+          commands = ['usi']
+          for case in cases:
+              commands.extend(['position sfen ' + case['sfen'], 'legalall'])
+          commands.append('quit')
+          try:
+              p = subprocess.run([str(exe)], input='\n'.join(commands)+'\n', encoding='utf-8', errors='replace', capture_output=True, timeout=240, cwd=str(exe.parent))
+          except subprocess.TimeoutExpired as e:
+              (out / 'engine-timeout.txt').write_text(str(e), encoding='utf-8')
+              raise
+          (out / 'engine-stdout.log').write_text(p.stdout, encoding='utf-8')
+          (out / 'engine-stderr.log').write_text(p.stderr, encoding='utf-8')
+          rows = [s.split() for s in p.stdout.splitlines() if s.startswith('legalall ')]
+          differences = []
+          for i, (row, case) in enumerate(zip(rows,cases)):
+              n, actual = int(row[1]), row[2:]
+              expected = set(case['moves'])
+              missing = sorted(expected - set(actual))
+              extra = sorted(set(actual) - expected)
+              duplicates = sorted(m for m,c in collections.Counter(actual).items() if c > 1)
+              if missing or extra or duplicates or n != len(actual):
+                  differences.append(dict(index=i,name=case['name'],sfen=case['sfen'],missing=missing,extra=extra,duplicates=duplicates,declared=n,received=len(actual)))
+          (out / 'differences.json').write_text(json.dumps(differences, indent=2), encoding='utf-8')
+          summary = dict(exe=exe.name, exe_sha256=hashlib.sha256(exe.read_bytes()).hexdigest(), seed=20261205, cases_sha256=hashlib.sha256(case_bytes).hexdigest(), requested=len(cases), received=len(rows), checked_positions=sum(c['check'] for c in cases), mismatches=len(differences), returncode=p.returncode, usiok='usiok' in p.stdout.splitlines())
+          (out / 'summary.json').write_text(json.dumps(summary,indent=2),encoding='utf-8')
+          print(json.dumps(summary,indent=2))
+          print(json.dumps(differences[:5],indent=2))
+          if p.returncode or not summary['usiok'] or len(rows)!=len(cases) or differences:
+              raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: SM124-movegen-audit-${{ matrix.cpu }}
+          path: audit-result/
+          if-no-files-found: error
