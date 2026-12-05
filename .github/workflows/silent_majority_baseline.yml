@@ -48,6 +48,14 @@ jobs:
           assert s.count(marker) == 1
           probe = b'else if (token == "legalall") { std::vector<std::string> moves; for (MoveList<LegalAll> ml(pos); !ml.end(); ++ml) moves.push_back(ml.move().toUSI()); std::sort(moves.begin(), moves.end()); std::cout << "legalall " << moves.size(); for (const auto& m : moves) std::cout << " " << m; std::cout << std::endl; }'
           p.write_bytes(s.replace(marker, marker + b'\n\t\t' + probe))
+          # LegalAll is instantiated only in debug/learning builds upstream.
+          # Enable that existing implementation for the audit command in release builds.
+          import re
+          p = Path('src/generateMoves.cpp')
+          s = p.read_bytes()
+          s, n = re.subn(rb'#if !defined NDEBUG \|\| defined LEARN\r?\n(template ExtMove\* generateMoves<LegalAll[^\n]+\n)#endif\r?\n', rb'\1', s)
+          assert n == 1
+          p.write_bytes(s)
           PY
           case '${{ matrix.cpu }}' in
             AVX2_BMI2) flags="-march=x86-64 -mavx2 -mbmi2 -msse4.2 -DHAVE_AVX2 -DHAVE_BMI2 -DHAVE_SSE4 -DHAVE_SSE42";;
