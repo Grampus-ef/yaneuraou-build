@@ -1,0 +1,59 @@
+name: V10.00beta FuriPV Windows k3k3z ZEN1
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/build_v1000_furipv_zen1.yml
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        cpu: [ZEN1]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify and extract source
+        shell: pwsh
+        run: |
+          $zip = 'FuriPV_V1000beta_k3k3z_V01_source.zip'
+          $expected = '4b266bd374359b1a74a526f3d57925325106446753930385c38481e0ce37efa8'
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() -ne $expected) { throw 'Source SHA256 mismatch' }
+          Expand-Archive -LiteralPath $zip -DestinationPath build-v1000
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            make
+            python
+            mingw-w64-ucrt-x86_64-gcc
+      - name: Build
+        shell: msys2 {0}
+        run: |
+          cd build-v1000
+          grep -Fq 'AVX2|ZEN2)' BUILD_WINDOWS.sh
+          sed -i 's/AVX2|ZEN2)/AVX2|ZEN1|ZEN2)/' BUILD_WINDOWS.sh
+          grep -Fq 'AVX2|ZEN1|ZEN2)' BUILD_WINDOWS.sh
+          bash BUILD_WINDOWS.sh '${{ matrix.cpu }}'
+      - name: USI handshake and hash
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem build-v1000/bin/*.exe
+          if (@($exe).Count -ne 1) { throw 'Expected one EXE' }
+          $log = 'usi', 'quit' | & $exe.FullName
+          $log | Set-Content build-v1000/bin/USI.log
+          if ($LASTEXITCODE -ne 0 -or -not ($log -contains 'usiok')) { throw 'USI failed' }
+          foreach ($opt in @('FuriBisha','FuriBishaForcePly','FuriBishaMinShift','HideSearchInfo')) {
+            if (-not ($log -match "^option name $opt ")) { throw "Missing option $opt" }
+          }
+          (Get-FileHash $exe.FullName -Algorithm SHA256).Hash + '  ' + $exe.Name | Set-Content build-v1000/bin/SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FuriPV-V1000beta-k3k3z-${{ matrix.cpu }}
+          path: build-v1000/bin/
+          if-no-files-found: error
